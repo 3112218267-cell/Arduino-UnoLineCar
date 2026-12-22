@@ -5,6 +5,7 @@
 const byte SENSOR_PINS[] = {A0, A1, A5};
 const int WEIGHTS[] = {-2, 0, 2};
 const byte LINE_LEVEL = LOW;
+const int LINE_STEERING_SIGN = -1;  // 按实车方向反转循迹纠偏和丢线找回
 const byte LEFT_EN = 5, LEFT_IN1 = 7, LEFT_IN2 = 11;
 const byte RIGHT_EN = 6, RIGHT_IN1 = 9, RIGHT_IN2 = 10;
 const byte SONAR_TRIG = 12, SONAR_ECHO = 8;  // Uno D8 是 Timer1 的 ICP1
@@ -13,7 +14,7 @@ const unsigned long BT_BAUD = 9600;
 
 const unsigned long SAMPLE_MS = 10, SEARCH_MS = 250;
 const unsigned long STEER_MS = 380, PIVOT_MS = 300, STEER_REPEAT_GAP_MS = 300;
-const int BASE_PWM = 95, SEARCH_PWM = 95;
+const int BASE_PWM = 80, SEARCH_PWM = 95;
 const int MANUAL_FORWARD_PWM = 120, MANUAL_REVERSE_PWM = 100;
 const int STEER_DELTA_PWM = 40, PIVOT_PWM = 110;
 static_assert(STEER_DELTA_PWM > 0 && 2 * STEER_DELTA_PWM < MANUAL_FORWARD_PWM &&
@@ -21,6 +22,7 @@ static_assert(STEER_DELTA_PWM > 0 && 2 * STEER_DELTA_PWM < MANUAL_FORWARD_PWM &&
               "Both wheels must keep their direction during manual steering");
 const float KP = 30.0f, KD = 16.0f;  // 微分项按相邻采样的误差差值计算
 
+const bool ENABLE_SONAR_AVOIDANCE = false;  // 临时关闭，需要避障时改为 true
 const unsigned long PING_MS = 65, ECHO_TIMEOUT_MS = 45;
 const int STOP_CM = 30, RESUME_CM = 35;
 const unsigned long OBSTACLE_BRAKE_MS = 220;
@@ -47,7 +49,7 @@ volatile uint16_t echoTicks = 0;  // 先存上升沿时间，捕获下降沿后�
 unsigned long lastPing = 0;
 int distanceCm = -1;
 byte clearSamples = 0;
-bool frontBlocked = true;
+bool frontBlocked = ENABLE_SONAR_AVOIDANCE;
 
 ISR(TIMER1_CAPT_vect) {
   uint16_t captured = ICR1;
@@ -241,7 +243,7 @@ void followLine(unsigned long now) {
     if (digitalRead(SENSOR_PINS[i]) == LINE_LEVEL) {
       sum += WEIGHTS[i];
       ++hits;
-    } 
+    }
   }
 
   if (hits == 0) {
@@ -256,14 +258,15 @@ void followLine(unsigned long now) {
     return;
   }
 
-  float error = (float)sum / hits;
+  int signedSum = LINE_STEERING_SIGN * sum;
+  float error = (float)signedSum / hits;
   float change = previousValid ? error - previousError : 0;
   int correction = (int)(KP * error + KD * change);
   drive(BASE_PWM + correction, BASE_PWM - correction);
   previousError = error;
   previousValid = seenLine = true;
   lastSeen = now;
-  lastSide = (sum > 0) - (sum < 0);
+  lastSide = (signedSum > 0) - (signedSum < 0);
 }
 
 void reportSensors(unsigned long now) {
@@ -275,11 +278,13 @@ void reportSensors(unsigned long now) {
   else Serial.print(F("IDLE"));
   Serial.print(F(" DO="));
   for (byte pin : SENSOR_PINS) Serial.print(digitalRead(pin));
-  Serial.print(F(" CM="));
-  if (distanceCm < 0) Serial.print(F("--"));
-  else if (distanceCm > 400) Serial.print(F(">400"));
-  else Serial.print(distanceCm);
-  Serial.print(frontBlocked ? F(" BLOCK") : F(" CLEAR"));
+  if (ENABLE_SONAR_AVOIDANCE) {
+    Serial.print(F(" CM="));
+    if (distanceCm < 0) Serial.print(F("--"));
+    else if (distanceCm > 400) Serial.print(F(">400"));
+    else Serial.print(distanceCm);
+    Serial.print(frontBlocked ? F(" BLOCK") : F(" CLEAR"));
+  }
   Serial.println();
 }
 
@@ -291,21 +296,25 @@ void setup() {
   }
   stopCar();
   for (byte pin : SENSOR_PINS) pinMode(pin, INPUT_PULLUP);
-  digitalWrite(SONAR_TRIG, LOW);
-  pinMode(SONAR_TRIG, OUTPUT);
-  pinMode(SONAR_ECHO, INPUT);
-  // 正常计数模式。D9、D10 仍作数字输出，电机 PWM 由 D5、D6 提供。
-  TCCR1A = 0;
-  TCCR1B = _BV(ICNC1) | _BV(ICES1) | _BV(CS11) | _BV(CS10);
-  lastPing = millis() - PING_MS;
+  if (ENABLE_SONAR_AVOIDANCE) {
+    digitalWrite(SONAR_TRIG, LOW);
+    pinMode(SONAR_TRIG, OUTPUT);
+    pinMode(SONAR_ECHO, INPUT);
+    // 正常计数模式。D9、D10 仍作数字输出，电机 PWM 由 D5、D6 提供。
+    TCCR1A = 0;
+    TCCR1B = _BV(ICNC1) | _BV(ICES1) | _BV(CS11) | _BV(CS10);
+    lastPing = millis() - PING_MS;
+  }
   Serial.begin(115200);
   bluetooth.begin(BT_BAUD);
 }
 
 void loop() {
   unsigned long now = millis();
-  updateSonar(now);
-  updateObstacleBrake(now);
+  if (ENABLE_SONAR_AVOIDANCE) {
+    updateSonar(now);
+    updateObstacleBrake(now);
+  }
   readCommands(now);
   if (mode == AUTO_LINE) {
     followLine(now);
